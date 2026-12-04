@@ -3,6 +3,7 @@
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { type z } from "zod";
+import { MapPin } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -15,6 +16,7 @@ import {
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -22,42 +24,70 @@ import {
 } from "@/components/ui/form";
 import { toast } from "sonner";
 import { useState } from "react";
-import { addBridgeSchema } from "@/app/schema/add-bridge";
+import { addBridgeFormSchema } from "@/app/schema/add-bridge";
+import { bridgeLocationFormSchema } from "@/app/schema/bridge-location";
+import { BridgeWeather } from "@/components/bridge-weather";
+import {
+  BrowserLocationButton,
+  useBrowserLocation,
+} from "@/components/browser-location-button";
 import { api } from "@/trpc/react";
 
-type AddBridgeFormValues = z.infer<typeof addBridgeSchema>;
-
 export function AddBridgeForm() {
-  const [error, setError] = useState(false);
-  // const utils = api.useUtils();
+  const [previewKey, setPreviewKey] = useState<string | null>(null);
   const addBridgeMutation = api.bridge.addBridge.useMutation({
     onSuccess() {
       toast.success("Bridge added successfully!");
       form.reset();
-      // void utils.user.ownedDevices.invalidate();
+      setPreviewKey(null);
     },
     onError() {
       toast.error("Failed to add bridge. Please try again.");
-      setError(true);
     },
   });
 
-  const form = useForm<AddBridgeFormValues>({
-    resolver: zodResolver(addBridgeSchema),
+  const form = useForm<z.input<typeof addBridgeFormSchema>>({
+    resolver: zodResolver(addBridgeFormSchema, undefined, { raw: true }),
     defaultValues: {
       bridgeName: "",
       bridgeId: "",
       bridgeSecret: "",
+      latitude: "",
+      longitude: "",
     },
   });
 
-  async function onSubmit(data: AddBridgeFormValues) {
-    setError(false);
-    await addBridgeMutation.mutateAsync(data);
+  const browserLocation = useBrowserLocation((coordinates) => {
+    setPreviewKey(null);
+    form.setValue("latitude", coordinates.latitude, {
+      shouldDirty: true,
+      shouldValidate: true,
+    });
+    form.setValue("longitude", coordinates.longitude, {
+      shouldDirty: true,
+      shouldValidate: true,
+    });
+  });
+
+  const [latitude, longitude] = form.watch(["latitude", "longitude"]);
+  const location = bridgeLocationFormSchema.safeParse({ latitude, longitude });
+  const locationKey = location.success ? JSON.stringify(location.data) : null;
+
+  function previewWeather() {
+    if (locationKey) {
+      setPreviewKey(locationKey);
+    } else {
+      void form.trigger(["latitude", "longitude"], { shouldFocus: true });
+    }
+  }
+
+  function onSubmit(data: z.input<typeof addBridgeFormSchema>) {
+    browserLocation.cancelLocation();
+    addBridgeMutation.mutate(addBridgeFormSchema.parse(data));
   }
 
   return (
-    <Card className="m-10 w-2/3 border-0">
+    <Card className="m-4 w-full max-w-xl sm:m-8">
       <CardHeader className="text-center">
         <div className="mx-auto mb-4 flex size-12 items-center justify-center rounded-lg bg-gradient-to-tr from-indigo-500 to-blue-500 shadow-lg">
           <svg
@@ -80,7 +110,7 @@ export function AddBridgeForm() {
           Add New Bridge
         </CardTitle>
         <CardDescription className="text-muted-foreground">
-          Enter your Bridge credentials to add it to your account
+          Enter your bridge credentials and location to start monitoring.
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -141,19 +171,80 @@ export function AddBridgeForm() {
                 </FormItem>
               )}
             />
-            {error && (
-              <p className="w-full text-center font-bold text-red-500">
-                Failed to add bridge. Please check your credentials and try
-                again.
+            <fieldset className="space-y-3 rounded-xl border bg-slate-50/70 p-4">
+              <legend className="flex items-center gap-2 px-1 text-sm font-semibold">
+                <MapPin aria-hidden="true" className="size-4 text-indigo-600" />
+                Bridge location
+              </legend>
+              <p className="text-sm text-slate-600">
+                Coordinates in decimal degrees let Open-Meteo estimate weather
+                near the bridge.
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {(["latitude", "longitude"] as const).map((name) => (
+                  <FormField
+                    key={name}
+                    control={form.control}
+                    name={name}
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel className="capitalize">{name}</FormLabel>
+                        <FormControl>
+                          <Input
+                            {...field}
+                            onChange={(event) => {
+                              browserLocation.cancelLocation();
+                              field.onChange(event);
+                            }}
+                            className="h-10 bg-white"
+                            placeholder={
+                              name === "latitude" ? "19.0760" : "72.8777"
+                            }
+                          />
+                        </FormControl>
+                        <FormDescription>
+                          {name === "latitude"
+                            ? "−90° to 90°"
+                            : "−180° to 180°"}
+                        </FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                ))}
+              </div>
+              <BrowserLocationButton
+                location={browserLocation}
+                disabled={addBridgeMutation.isPending}
+              />
+              {location.success && previewKey === locationKey ? (
+                <BridgeWeather location={location.data} />
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={previewWeather}
+                >
+                  Preview weather
+                </Button>
+              )}
+            </fieldset>
+            {addBridgeMutation.isError && (
+              <p
+                role="alert"
+                className="w-full text-center text-sm font-semibold text-red-700"
+              >
+                Failed to add bridge. Check your credentials and try again.
               </p>
             )}
             <Button
               type="submit"
               size="lg"
               className="mt-1 w-full bg-gradient-to-tr from-indigo-500 to-blue-500 shadow-lg"
-              disabled={form.formState.isSubmitting}
+              disabled={addBridgeMutation.isPending}
             >
-              {form.formState.isSubmitting ? (
+              {addBridgeMutation.isPending ? (
                 <span className="flex items-center gap-2">
                   <svg
                     className="size-4 animate-spin"

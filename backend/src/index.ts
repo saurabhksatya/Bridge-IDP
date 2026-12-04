@@ -1,5 +1,4 @@
-/* eslint-disable @typescript-eslint/no-misused-promises */
-import WebSocket from "ws"
+import { WebSocketServer } from "ws"
 import { createServer } from "http"
 import { Hub } from "./Hub"
 import { Device } from "./Device"
@@ -14,89 +13,78 @@ const server = createServer((req, res) => {
     res.end("Server is online")
     return
   }
+  res.writeHead(404).end()
 })
-const wss = new WebSocket.Server({ noServer: true })
+const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 })
 
-server.on("upgrade", async (req, socket, head) => {
-  const url = new URL(req.url || "", "http://localhost")
-  const path = url.pathname.split("/").filter(Boolean)
+server.on("upgrade", (req, socket, head) => {
+  const onError = () => socket.destroy()
+  const timeout = setTimeout(() => socket.destroy(), 5000)
+  socket.on("error", onError)
 
-  console.log("Upgrade request for path:", path)
+  const authenticate = async () => {
+    const path = (req.url ?? "").split("?")[0].split("/")
+    const [, type, id, secret] = path
+    if (path.length !== 4 || (type !== "device" && type !== "client") || !id || !secret) {
+      socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+      return
+    }
 
-  if (path.length !== 3) {
-    socket.write("HTTP/1.1 400 Bad Request\r\n\r\nInvalid endpoint")
-    socket.destroy()
-    return
+    let ownerId: string
+    if (type === "device") {
+      const bridge = await db.bridge.findFirst({
+        where: { id, secretKey: secret },
+        select: { userId: true },
+      })
+      if (!bridge?.userId) {
+        socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n")
+        return
+      }
+      ownerId = bridge.userId
+    } else {
+      const user = await db.user.findFirst({ where: { id, secret }, select: { id: true } })
+      if (!user) {
+        socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n")
+        return
+      }
+      ownerId = user.id
+    }
+
+    if (socket.destroyed || !socket.writable) return
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      socket.removeListener("error", onError)
+      let alive = true
+      ws.on("pong", () => {
+        alive = true
+      })
+      const heartbeat = setInterval(() => {
+        if (!alive) {
+          ws.terminate()
+          return
+        }
+        alive = false
+        ws.ping()
+        if (type === "client") ws.send('{"type":"heartbeat"}')
+      }, 5000)
+      ws.once("close", () => clearInterval(heartbeat))
+
+      if (type === "device") {
+        hub.addDevice(new Device(ws, id, hub, ownerId))
+      } else {
+        hub.addClient(new Client(ws, ownerId, hub))
+      }
+    })
   }
 
-  const [type, id, secret] = path
-  if (!id || !secret) {
-    socket.write("HTTP/1.1 400 Bad Request\r\n\r\nInvalid endpoint")
-    socket.destroy()
-    return
-  }
-
-  if (type === "device") {
-    const bridge = await db.bridge.findUnique({ where: { id } })
-    if (!bridge || bridge.secretKey !== secret) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\nInvalid credentials")
-      socket.destroy()
-      return
-    }
-  } else if (type === "client") {
-    const dbClient = await db.user.findUnique({ where: { id } })
-    if (!dbClient || dbClient.secret !== secret) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\nInvalid credentials")
-      socket.destroy()
-      return
-    }
-  } else {
-    socket.write("HTTP/1.1 400 Bad Request\r\n\r\nInvalid endpoint")
-    socket.destroy()
-    return
-  }
-
-  console.log(`Upgrade request for ${type} with ID: ${id} and secret: ${secret}`)
-
-  // If checks pass, proceed with upgrade
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit("connection", ws, req)
-  })
-})
-
-wss.on("connection", async (ws: WebSocket, req) => {
-  const url = new URL(req.url || "", "http://localhost")
-  const path = url.pathname.split("/").filter(Boolean)
-  const [type, id] = path
-
-  if (type === "device") {
-    const bridge = await db.bridge.findUnique({ where: { id } })
-    if (!bridge) return // Should not happen since checked in upgrade
-
-    if (hub.getDevice(id)) {
-      ws.close(1008, "Device with this ID already connected")
-      return
-    }
-
-    if (!bridge.userId) {
-      ws.close(1008, "Associated client not found")
-      return
-    }
-    const device = new Device(ws, id, hub, bridge.userId)
-    hub.addDevice(id, device)
-    console.log(`Device connected: ${id}`)
-  } else if (type === "client") {
-    if (hub.getClient(id)) {
-      ws.close(1008, "Already Connected")
-      return
-    }
-
-    const client = new Client(ws, id, hub)
-    hub.addClient(id, client)
-    console.log(`Client connected: ${id}`)
-  }
+  void authenticate()
+    .catch((error) => {
+      console.error("WebSocket authentication failed", error)
+      if (!socket.destroyed) socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
+    })
+    .finally(() => clearTimeout(timeout))
 })
 
-server.listen(8080, () => {
-  console.log(`WebSocket server is running at port 8080 in ${env.NODE_ENV} mode`)
+const port = process.env.PORT ?? 8080
+server.listen(Number(port), () => {
+  console.log(`WebSocket server is running at port ${port} in ${env.NODE_ENV} mode`)
 })

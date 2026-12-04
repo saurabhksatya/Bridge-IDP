@@ -80,6 +80,8 @@ model Verification {
 model Bridge {
   id        String  @id @default(cuid())
   name      String?
+  latitude  Float?
+  longitude Float?
   userId    String?
   secretKey String  @unique @default(uuid())
   user      User?   @relation(fields: [userId], references: [id], onDelete: Cascade)

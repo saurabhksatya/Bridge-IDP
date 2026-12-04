@@ -1,113 +1,101 @@
 import WebSocket from "ws"
-import { type Hub } from "./Hub"
+import { randomUUID } from "crypto"
+import type { Hub } from "./Hub"
 import { db } from "./db"
+import { isSignalColor, isSignalMode, parseMessage, type SignalColor, type SignalMode } from "./signal"
+
+interface SignalState {
+  color: SignalColor
+  automatic: SignalColor
+  mode: SignalMode
+}
+
+function isNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value)
+}
 
 export class Device {
-  public ws: WebSocket
-  public id: string
-  private hub: Hub
-  private clientId: string
+  private signal: SignalState | null = null
+  private pending: { id: string; mode: SignalMode; timeout: NodeJS.Timeout } | null = null
 
-  constructor(ws: WebSocket, id: string, hub: Hub, clientId: string) {
-    this.ws = ws
-    this.id = id
-    this.clientId = clientId
-
-    this.hub = hub
-
-    this.ws.on("message", (data) => {
-      void this.handleMessage(data)
+  constructor(
+    public readonly ws: WebSocket,
+    public readonly id: string,
+    private readonly hub: Hub,
+    public readonly ownerId: string
+  ) {
+    ws.on("message", (data, isBinary) => {
+      if (isBinary) return
+      void this.handleMessage(data).catch((error) => {
+        console.error(`Could not store telemetry for bridge ${id}`, error)
+      })
     })
-
-    this.ws.on("close", () => {
-      this.hub.removeDevice(this.id)
-      console.log(`Device ${this.id} disconnected`)
+    ws.on("close", () => {
+      this.clearPending()
+      hub.removeDevice(this)
     })
+    ws.on("error", () => ws.terminate())
+  }
 
-    this.ws.on("error", (error) => {
-      console.error(`Device ${this.id} error:`, error)
+  snapshot(online = true) {
+    return {
+      type: "signal_state",
+      bridgeId: this.id,
+      online,
+      signal: online ? this.signal : null,
+      pending: online ? (this.pending?.mode ?? null) : null,
+    }
+  }
+
+  requestOverride(mode: SignalMode) {
+    if (!this.signal || this.ws.readyState !== WebSocket.OPEN) return "The device has not reported a light yet."
+    if (this.pending) return "Wait for the device to confirm the previous request."
+
+    const id = randomUUID()
+    const timeout = setTimeout(() => {
+      this.clearPending()
+      if (this.hub.getDevice(this.id) !== this) return
+      this.hub.broadcast(this.ownerId, {
+        ...this.snapshot(),
+        error: "The device did not confirm the requested light change.",
+      })
+    }, 4500)
+    this.pending = { id, mode, timeout }
+    this.ws.send(`signal:${mode}:${id}`, (error) => {
+      if (error) this.ws.terminate()
     })
+    this.hub.broadcast(this.ownerId, this.snapshot())
+    return null
+  }
+
+  private clearPending() {
+    if (this.pending) clearTimeout(this.pending.timeout)
+    this.pending = null
   }
 
   private async handleMessage(data: WebSocket.RawData) {
-    const message = data.toString().trim()
-    console.log(`Device ${this.id} message: ${message}`)
+    if (this.hub.getDevice(this.id) !== this) return
+    const message = parseMessage(data)
+    if (!message) return
 
-    let parsed: {
-      weight: number
-      peakAccel: number
-      rmsAccel: number
-      frequency: number
-    }
-
-    try {
-      parsed = JSON.parse(message)
-    } catch {
-      console.warn(`Device ${this.id} sent invalid JSON.`)
-      this.ws.send(JSON.stringify({ error: "Invalid JSON" }))
+    if (message.type === "signal_state") {
+      const { color, automatic, mode, commandId } = message
+      if (!isSignalColor(color) || !isSignalColor(automatic) || !isSignalMode(mode)) return
+      if (this.pending && commandId === this.pending.id && mode === this.pending.mode) this.clearPending()
+      this.signal = { color, automatic, mode }
+      this.hub.broadcast(this.ownerId, this.snapshot())
       return
     }
-    // {"weight":0.89,"peakAccel":0.000,"rmsAccel":0.000,"frequency":0.00}
-    const { weight, peakAccel, rmsAccel, frequency } = parsed
 
-    if (
-      !Number.isFinite(weight) ||
-      !Number.isFinite(peakAccel) ||
-      !Number.isFinite(rmsAccel) ||
-      !Number.isFinite(frequency)
-    ) {
-      this.ws.send(
-        JSON.stringify({
-          error: "Invalid sensor values",
-        })
-      )
-      return
-    }
+    const { weight, peakAccel, rmsAccel, frequency } = message
+    if (!isNumber(weight) || !isNumber(peakAccel) || !isNumber(rmsAccel) || !isNumber(frequency)) return
 
     const status = weight > 150 || rmsAccel > 0.15 ? "DANGER" : weight > 130 || rmsAccel > 0.08 ? "WARNING" : "SAFE"
-
     const record = await db.records.create({
-      data: {
-        bridgeId: this.id,
-        weight,
-        peakAccel: peakAccel,
-        rmsAccel: rmsAccel,
-        frequency,
-        status,
-      },
+      data: { bridgeId: this.id, weight, peakAccel, rmsAccel, frequency, status },
     })
-
-    const payload = JSON.stringify({
-      id: record.id,
-      bridgeId: this.id,
-      createdAt: record.createdAt.toISOString(),
-
-      weight: record.weight,
-      peakAccel: record.peakAccel,
-      rmsAccel: record.rmsAccel,
-      frequency: record.frequency,
-      status: record.status,
-    })
-
-    const client = this.hub.getClient(this.clientId)
-
-    if (client && client.ws.readyState === WebSocket.OPEN) {
-      client.send(payload)
-    }
-
-    console.log(
-      `Bridge ${this.id}
-      Weight: ${weight}
-      Peak: ${peakAccel}
-      RMS: ${rmsAccel}
-      Frequency: ${frequency} Hz
-      Status: ${status}`
-    )
-  }
-
-  send(data: string) {
-    if (this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(data)
+    if (this.hub.getDevice(this.id) === this) {
+      this.hub.broadcast(this.ownerId, { ...record, createdAt: record.createdAt.toISOString() })
     }
   }
 }

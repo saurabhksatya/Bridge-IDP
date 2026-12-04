@@ -4,6 +4,9 @@ import { useEffect, useMemo, useState } from "react";
 import { useWebSocket } from "@/contexts/websocket-context";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
+import { BridgeLocationEditor } from "@/components/bridge-location-editor";
+import { BridgeWeather } from "@/components/bridge-weather";
+import { BridgeTrafficLight } from "@/components/bridge-traffic-light";
 import { CheckCircle, AlertTriangle, Activity, Network, Waves } from "lucide-react";
 import type { Records } from "generated/prisma";
 
@@ -20,7 +23,9 @@ interface LiveRecord {
 
 interface BridgeWithRecords {
   id: string;
-  name: string;
+  name: string | null;
+  latitude: number | null;
+  longitude: number | null;
   Records: Records[];
 }
 
@@ -94,8 +99,9 @@ const lastRecordFrom = (records: Records[]) => {
   return records[0];
 };
 
-const readableAge = (past: Date) => {
-  const seconds = Math.floor((Date.now() - past.getTime()) / 1000);
+const readableAge = (past: Date, now: number | null) => {
+  if (now === null) return "—";
+  const seconds = Math.max(0, Math.floor((now - past.getTime()) / 1000));
   if (seconds < 60) return `${seconds} sec ago`;
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes} min ago`;
@@ -110,10 +116,12 @@ export function BridgeLiveDashboard({ bridges }: Props) {
   const [liveRecords, setLiveRecords] = useState<Record<string, LiveRecord[]>>(
     {},
   );
-  const [, setTick] = useState(0);
+  const [now, setNow] = useState<number | null>(null);
 
   useEffect(() => {
-    const timer = setInterval(() => setTick((t) => t + 1), 10000);
+    const updateTime = () => setNow(Date.now());
+    updateTime();
+    const timer = setInterval(updateTime, 10000);
     return () => clearInterval(timer);
   }, []);
 
@@ -122,13 +130,18 @@ export function BridgeLiveDashboard({ bridges }: Props) {
 
     try {
       const parsed = JSON.parse(lastMessage.data as string) as LiveRecord;
-      if (!parsed.bridgeId || parsed.weight == null || !parsed.createdAt)
+      if (
+        !parsed.bridgeId ||
+        parsed.weight == null ||
+        !Number.isFinite(Date.parse(parsed.createdAt))
+      )
         return;
 
       setLiveRecords((prev) => {
         const existing = prev[parsed.bridgeId] ?? [];
-        // Add new record and keep only the last 10
-        const updated = [...existing, parsed].slice(-10);
+        const updated = [...existing, parsed]
+          .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+          .slice(-10);
         return {
           ...prev,
           [parsed.bridgeId]: updated,
@@ -201,7 +214,7 @@ export function BridgeLiveDashboard({ bridges }: Props) {
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-2">
             {bridgesWithLive.map((bridge) => {
               const lastRecord = bridge.latestRecord?.record as
                 | Records
@@ -222,7 +235,7 @@ export function BridgeLiveDashboard({ bridges }: Props) {
                           <Network className="h-5 w-5 text-indigo-600" />
                         </div>
                         <CardTitle className="text-lg font-semibold text-gray-900">
-                          {bridge.name}
+                          {bridge.name ?? "Unnamed bridge"}
                         </CardTitle>
                       </div>
                       {bridge.statusIcon}
@@ -233,7 +246,7 @@ export function BridgeLiveDashboard({ bridges }: Props) {
                     <Separator />
                     <div className="space-y-3">
                       <div className="flex items-center justify-between">
-                        <span className="text-sm text-gray-500">Status</span>
+                        <span className="text-sm text-gray-500">Load status</span>
                         <span
                           className={`flex items-center gap-1 text-sm font-semibold ${bridge.statusClass}`}
                         >
@@ -294,7 +307,7 @@ export function BridgeLiveDashboard({ bridges }: Props) {
                           Last updated
                         </span>
                         <span className="text-sm font-semibold text-gray-900">
-                          {lastTimestamp ? readableAge(lastTimestamp) : "N/A"}
+                          {lastTimestamp ? readableAge(lastTimestamp, now) : "N/A"}
                         </span>
                       </div>
 
@@ -302,7 +315,7 @@ export function BridgeLiveDashboard({ bridges }: Props) {
                         <div className="rounded-lg border bg-green-50 px-3 py-2 text-sm text-gray-700">
                           Live reading: {bridge.liveLast.weight.toFixed(1)} g
                           (updated{" "}
-                          {readableAge(new Date(bridge.liveLast.createdAt))})
+                          {readableAge(new Date(bridge.liveLast.createdAt), now)})
                         </div>
                       )}
 
@@ -310,10 +323,24 @@ export function BridgeLiveDashboard({ bridges }: Props) {
                         <div className="rounded-lg border bg-blue-50 px-3 py-2 text-sm text-gray-700">
                           DB reading: {bridge.dbLast.weight.toFixed(1)} g
                           (recorded{" "}
-                          {readableAge(new Date(bridge.dbLast.createdAt))})
+                          {readableAge(new Date(bridge.dbLast.createdAt), now)})
                         </div>
                       )}
                     </div>
+                    <BridgeTrafficLight bridgeId={bridge.id} />
+                    <BridgeLocationEditor
+                      bridgeId={bridge.id}
+                      latitude={bridge.latitude}
+                      longitude={bridge.longitude}
+                    />
+                    <BridgeWeather
+                      location={
+                        bridge.latitude !== null && bridge.longitude !== null
+                          ? { latitude: bridge.latitude, longitude: bridge.longitude }
+                          : null
+                      }
+                      reading={lastRecord ?? null}
+                    />
                   </CardContent>
                 </Card>
               );

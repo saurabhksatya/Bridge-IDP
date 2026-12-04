@@ -1,39 +1,46 @@
-import { type Device } from "./Device.js"
-import { type Client } from "./Client.js"
+import type { Device } from "./Device"
+import type { Client } from "./Client"
 
 export class Hub {
   private devices = new Map<string, Device>()
-  private clients = new Map<string, Client>()
+  private clients = new Map<string, Set<Client>>()
 
-  addDevice(id: string, device: Device) {
-    this.devices.set(id, device)
+  addDevice(device: Device) {
+    const previous = this.devices.get(device.id)
+    this.devices.set(device.id, device)
+    previous?.ws.terminate()
+    if (previous && previous.ownerId !== device.ownerId) {
+      this.broadcast(previous.ownerId, previous.snapshot(false))
+    }
+    this.broadcast(device.ownerId, device.snapshot())
   }
 
-  removeDevice(id: string) {
-    this.devices.delete(id)
+  removeDevice(device: Device) {
+    if (this.devices.get(device.id) !== device) return
+    this.devices.delete(device.id)
+    this.broadcast(device.ownerId, device.snapshot(false))
   }
 
-  getDevice(id: string): Device | undefined {
+  getDevice(id: string) {
     return this.devices.get(id)
   }
 
-  getAllDevices(): Device[] {
-    return Array.from(this.devices.values())
+  addClient(client: Client) {
+    const connections = this.clients.get(client.id) ?? new Set<Client>()
+    connections.add(client)
+    this.clients.set(client.id, connections)
+    for (const device of this.devices.values()) {
+      if (device.ownerId === client.id) client.send(device.snapshot())
+    }
   }
 
-  addClient(id: string, client: Client) {
-    this.clients.set(id, client)
+  removeClient(client: Client) {
+    const connections = this.clients.get(client.id)
+    connections?.delete(client)
+    if (connections?.size === 0) this.clients.delete(client.id)
   }
 
-  removeClient(id: string) {
-    this.clients.delete(id)
-  }
-
-  getClient(id: string): Client | undefined {
-    return this.clients.get(id)
-  }
-
-  getAllClients(): Client[] {
-    return Array.from(this.clients.values())
+  broadcast(ownerId: string, message: object) {
+    for (const client of this.clients.get(ownerId) ?? []) client.send(message)
   }
 }
